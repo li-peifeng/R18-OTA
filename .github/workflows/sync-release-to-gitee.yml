@@ -21,14 +21,43 @@ concurrency:
 jobs:
   sync:
     name: Sync Gitee Release and assets
+    if: ${{ !contains(github.event.release.body, '<!-- avdb-go-github-only-v1 -->') }}
     runs-on: ubuntu-latest
     env:
-      GITEE_REPOSITORY_URL: ${{ secrets.GITEE_REPOSITORY_URL }}
       GITEE_BRANCH: master
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
 
     steps:
+      - name: Resolve release before accessing the mirror
+        id: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          event_file="${GITHUB_EVENT_PATH}"
+          if [[ "${GITHUB_EVENT_NAME}" == 'workflow_dispatch' ]]; then
+            event_file="${RUNNER_TEMP}/r18-release.json"
+            encoded_tag="$(jq -rn --arg value "${RELEASE_TAG}" '$value | @uri')"
+            curl --fail --location --silent --show-error \
+              --retry 3 --retry-all-errors \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H 'Accept: application/vnd.github+json' \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${encoded_tag}" |
+              jq -e '{release: .}' >"${event_file}"
+          fi
+          jq -e --arg tag "${RELEASE_TAG}" '
+            .release.tag_name == $tag and (.release.body == null or (.release.body | type) == "string")
+          ' "${event_file}" >/dev/null
+          if jq -e '(.release.body // "") | contains("<!-- avdb-go-github-only-v1 -->")' "${event_file}" >/dev/null; then
+            echo "Skipping GitHub-only Avdb Go release"
+            exit 0
+          fi
+          echo "RELEASE_EVENT_FILE=${event_file}" >>"${GITHUB_ENV}"
+          echo 'sync=true' >>"${GITHUB_OUTPUT}"
+
       - name: Check Gitee token
+        if: steps.release.outputs.sync == 'true'
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GITEE_REPOSITORY_URL: ${{ secrets.GITEE_REPOSITORY_URL }}
@@ -45,12 +74,14 @@ jobs:
           fi
 
       - name: Check out the released commit
+        if: steps.release.outputs.sync == 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
       - name: Mirror a sanitized source snapshot
+        if: steps.release.outputs.sync == 'true'
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GITEE_REPOSITORY_URL: ${{ secrets.GITEE_REPOSITORY_URL }}
@@ -98,6 +129,7 @@ jobs:
             "${snapshot_commit}:refs/tags/${RELEASE_TAG}"
 
       - name: Sync the Gitee Release and assets
+        if: steps.release.outputs.sync == 'true'
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GITEE_REPOSITORY_URL: ${{ secrets.GITEE_REPOSITORY_URL }}
@@ -118,9 +150,7 @@ jobs:
           fi
           gitee_api_url="${gitee_base_url}/api/v5/repos/${gitee_owner}/${gitee_repo}"
 
-          event_file="${GITHUB_EVENT_PATH}"
-          release_event_file=''
-          release_response_file=''
+          event_file="${RELEASE_EVENT_FILE}"
           create_response_file=''
           asset_dir="$(mktemp -d)"
           response_file="$(mktemp)"
@@ -133,27 +163,9 @@ jobs:
             rm -f "${response_file}" "${existing_assets_file}" \
               "${gitee_release_file}" "${expected_names_file}" \
               "${actual_names_file}"
-            [[ -z "${release_event_file}" ]] || rm -f "${release_event_file}"
-            [[ -z "${release_response_file}" ]] || rm -f "${release_response_file}"
             [[ -z "${create_response_file}" ]] || rm -f "${create_response_file}"
           }
           trap cleanup EXIT
-
-          if [[ "${GITHUB_EVENT_NAME}" == 'workflow_dispatch' ]]; then
-            release_event_file="$(mktemp)"
-            release_response_file="$(mktemp)"
-            encoded_github_tag="$(jq -rn --arg value "${RELEASE_TAG}" '$value | @uri')"
-            curl --fail --location --silent --show-error \
-              --retry 3 --retry-all-errors \
-              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-              -H 'Accept: application/vnd.github+json' \
-              --output "${release_response_file}" \
-              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${encoded_github_tag}"
-            jq -e --arg tag "${RELEASE_TAG}" '.tag_name == $tag' \
-              "${release_response_file}" >/dev/null
-            jq '{release: .}' "${release_response_file}" >"${release_event_file}"
-            event_file="${release_event_file}"
-          fi
 
           release_name="$(jq -r '.release.name // .release.tag_name' "${event_file}")"
           release_body="$(jq -r '.release.body // ""' "${event_file}")"
